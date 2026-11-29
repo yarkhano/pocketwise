@@ -1,91 +1,53 @@
-# Secrets
+# ---- Secrets (keep only the safe templates tracked) -------------------------
 .env
 .env.*
 !.env.example
-!.env.*.example
+backend/.env
+!backend/.env.example
+docs/presentation_credentials.txt
 *.pem
 *.key
-*.p12
-*.pfx
-*.jks
-*.keystore
-key.properties
-service-account*.json
-service_account*.json
 
-# Python
+# ---- Python / backend -------------------------------------------------------
 .venv/
 venv/
-env/
 __pycache__/
 *.py[cod]
-*.egg-info/
-.eggs/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-.hypothesis/
-.tox/
-.nox/
-
-# Coverage and builds
 .coverage
-.coverage.*
-coverage/
-coverage.xml
 htmlcov/
-build/
-dist/
 
-# Flutter and Dart
-.dart_tool/
-.pub/
-.pub-cache/
-.flutter-plugins
-.flutter-plugins-dependencies
-flutter_*.log
-*.symbols
-*.map.json
-
-# Android
-.gradle/
-.kotlin/
-local.properties
-.cxx/
-.externalNativeBuild/
-*.apk
-*.aab
-
-# Editors and operating systems
-.idea/
-.vscode/
-*.iml
-*.swp
-*.swo
-.DS_Store
-Thumbs.db
-Desktop.ini
-
-# Logs and temporary files
-*.log
-logs/
-tmp/
-temp/
-*.tmp
-
-# Databases and backups
-*.db
-*.sqlite
-*.sqlite3
+# ---- Database backups (never commit) ---------------------------------------
+backups/
 *.dump
 *.backup
-*.sql.gz
-backups/
-pgdata/
-postgres-data/
+*.partial
 
-# Temporary Office files
-~$*.docx
+# ---- Flutter / Dart (keep frontend/pubspec.lock TRACKED) --------------------
+frontend/.dart_tool/
+frontend/.flutter-plugins
+frontend/.flutter-plugins-dependencies
+frontend/.packages
+frontend/.pub-cache/
+frontend/.pub/
+frontend/build/
+frontend/coverage/
+frontend/android/.gradle/
+frontend/android/local.properties
+frontend/android/key.properties
+frontend/android/**/*.jks
+frontend/android/**/*.keystore
+frontend/android/app/debug/
+frontend/android/app/profile/
+frontend/android/app/release/
+frontend/ios/Pods/
+frontend/ios/.symlinks/
 
-# Keep pubspec.lock, migrations, Gradle wrapper files,
-# platform source files, and example environment files.
+# ---- Editors / OS -----------------------------------------------------------
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

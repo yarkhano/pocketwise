@@ -1,303 +1,379 @@
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+"""Public request/response types.
+
+Inputs forbid unknown keys. Money is a decimal string on the wire, calendar dates
+are date-only strings, and instants are timestamps with an offset.
+Nothing here exposes password hashes, user_id or session internals.
+"""
 import re
-from typing import Generic, Literal, TypeVar
+from collections.abc import Sequence
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from typing import Annotated, Any, Generic, Literal, TypeVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    PlainSerializer,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    WithJsonSchema,
+    model_validator,
+)
 
-ItemT = TypeVar("ItemT")
-_MONEY_STR_RE = re.compile(r"^(?:0|[1-9]\d*)(?:\.\d+)?$")
-_SENSITIVE_KEYS = {"password", "current_password", "new_password", "refresh_token", "access_token", "token"}
+# --------------------------------------------------------------------------
+# Constants shared with routers
+# --------------------------------------------------------------------------
+DEFAULT_PAGE_LIMIT = 200
+MAX_PAGE_LIMIT = 200
+MAX_MONEY = Decimal("999999999999.99")
+MAX_COLOR_VALUE = 4294967295
+
+_MONEY_RE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
-def _parse_money_string(raw: object, field_name: str, *, allow_zero: bool = False) -> Decimal:
-    if not isinstance(raw, str):
-        raise ValueError(f"{field_name} must be provided as a decimal string")
-    text = raw.strip()
-    if not _MONEY_STR_RE.match(text):
-        raise ValueError(f"{field_name} must be a valid decimal string")
-    parts = text.split(".", 1)
-    if len(parts) == 2 and len(parts[1]) > 2:
-        raise ValueError(f"{field_name} cannot have more than 2 decimal places")
-    try:
-        amount = Decimal(text)
-    except InvalidOperation as exc:
-        raise ValueError(f"{field_name} is not a valid decimal number") from exc
-    if not amount.is_finite():
-        raise ValueError(f"{field_name} must be finite")
-    if allow_zero:
-        if amount < Decimal("0"):
-            raise ValueError(f"{field_name} cannot be negative")
-    elif amount <= Decimal("0"):
-        raise ValueError(f"{field_name} must be greater than zero")
-    if abs(amount) >= Decimal("1000000000000"):
-        raise ValueError(f"{field_name} exceeds allowed range")
+# --------------------------------------------------------------------------
+# Field validators / reusable annotated types
+# --------------------------------------------------------------------------
+def _strip_text(value: Any) -> Any:
+    return value.strip() if isinstance(value, str) else value
+
+
+def _text(max_length: int, min_length: int = 1):
+    return Annotated[
+        str,
+        StringConstraints(min_length=min_length, max_length=max_length),
+        BeforeValidator(_strip_text),
+    ]
+
+
+def _parse_money(value: Any) -> Decimal:
+    if not isinstance(value, str):
+        raise ValueError('amount must be a decimal string such as "350.50"')
+    if not _MONEY_RE.fullmatch(value):
+        raise ValueError(
+            "amount must be a positive decimal string with at most 2 fractional digits"
+        )
+    amount = Decimal(value).quantize(Decimal("0.01"))
+    if amount <= 0:
+        raise ValueError("amount must be greater than zero")
+    if amount > MAX_MONEY:
+        raise ValueError("amount is too large")
     return amount
 
 
-def _format_two_decimals(value: Decimal | str) -> str:
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return f"{dec.quantize(Decimal('0.01')):.2f}"
+def _parse_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        raise ValueError("must be a calendar date (YYYY-MM-DD)")
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and _DATE_RE.fullmatch(value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise ValueError("not a valid calendar date") from None
+    raise ValueError("must be a calendar date (YYYY-MM-DD)")
 
 
-class StrictInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
+def _require_first_day(value: date) -> date:
+    if value.day != 1:
+        raise ValueError("month_start must be the first day of a month")
+    return value
 
 
-class OutputModel(BaseModel):
+def _parse_aware_datetime(value: Any) -> datetime:
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError("must be an ISO-8601 timestamp with a UTC offset") from None
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise ValueError("must be an ISO-8601 timestamp with a UTC offset")
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("timestamp must include a UTC offset such as Z")
+    return parsed.astimezone(timezone.utc)
+
+
+def _parse_timezone(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("timezone must be an IANA zone name")
+    name = value.strip()
+    if not name or len(name) > 64:
+        raise ValueError("timezone must be an IANA zone name of at most 64 characters")
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        raise ValueError("unknown timezone") from None
+    return name
+
+
+def _normalize_email(value: Any) -> Any:
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def _check_email(value: str) -> str:
+    value = value.lower()
+    if len(value) > 254:
+        raise ValueError("email is too long")
+    return value
+
+
+def _money_out(value: Decimal) -> str:
+    return f"{value:.2f}"
+
+
+def _instant_out(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# Inputs
+Money = Annotated[
+    Decimal,
+    BeforeValidator(_parse_money),
+    WithJsonSchema({"type": "string", "examples": ["350.50"]}),
+]
+DateOnly = Annotated[
+    date,
+    BeforeValidator(_parse_date),
+    WithJsonSchema({"type": "string", "format": "date", "examples": ["2026-11-01"]}),
+]
+MonthStart = Annotated[
+    date,
+    BeforeValidator(_parse_date),
+    AfterValidator(_require_first_day),
+    WithJsonSchema({"type": "string", "format": "date", "examples": ["2026-11-01"]}),
+]
+AwareDateTime = Annotated[
+    datetime,
+    BeforeValidator(_parse_aware_datetime),
+    WithJsonSchema({"type": "string", "format": "date-time"}),
+]
+TimezoneName = Annotated[str, BeforeValidator(_parse_timezone)]
+Email = Annotated[EmailStr, BeforeValidator(_normalize_email), AfterValidator(_check_email)]
+
+FullName = _text(80)
+CategoryName = _text(40)
+IconKey = _text(40)
+Note = _text(250, min_length=0)
+ReminderTitle = _text(120)
+TemplateName = _text(60)
+
+NewPassword = Annotated[str, StringConstraints(min_length=8, max_length=128)]
+LoginPassword = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+OpaqueToken = Annotated[str, StringConstraints(min_length=1, max_length=512)]
+
+EntityId = Annotated[StrictInt, "positive database identifier"]
+
+# Outputs
+MoneyOut = Annotated[
+    Decimal,
+    PlainSerializer(_money_out, return_type=str),
+    WithJsonSchema({"type": "string", "examples": ["350.50"]}),
+]
+InstantOut = Annotated[
+    datetime,
+    PlainSerializer(_instant_out, return_type=str),
+    WithJsonSchema({"type": "string", "format": "date-time"}),
+]
+
+CategoryType = Literal["income", "expense"]
+RepeatType = Literal["once", "monthly"]
+
+
+# --------------------------------------------------------------------------
+# Base classes
+# --------------------------------------------------------------------------
+class _Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+
+class _Output(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-class Page(BaseModel, Generic[ItemT]):
-    items: list[ItemT]
-    total: int = Field(ge=0)
+# --------------------------------------------------------------------------
+# Identity / profile
+# --------------------------------------------------------------------------
+class RegisterInput(_Input):
+    full_name: FullName
+    email: Email
+    password: NewPassword
 
 
-class RegisterInput(StrictInput):
-    full_name: str = Field(min_length=1, max_length=80)
-    email: EmailStr = Field(max_length=254)
-    password: str = Field(min_length=8, max_length=128)
-
-    @field_validator("full_name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("full_name cannot be blank")
-        return cleaned
-
-    @field_validator("email")
-    @classmethod
-    def normalize_email(cls, v: EmailStr) -> str:
-        return str(v).strip().lower()
+class LoginInput(_Input):
+    email: Email
+    password: LoginPassword
 
 
-class LoginInput(StrictInput):
-    email: EmailStr = Field(max_length=254)
-    password: str = Field(min_length=1, max_length=128)
-
-    @field_validator("email")
-    @classmethod
-    def normalize_email(cls, v: EmailStr) -> str:
-        return str(v).strip().lower()
+class RefreshInput(_Input):
+    refresh_token: OpaqueToken
 
 
-class RefreshInput(StrictInput):
-    refresh_token: str = Field(min_length=1)
-
-
-class TokenPair(BaseModel):
+class TokenPair(_Output):
     access_token: str
     refresh_token: str
-    token_type: str = "bearer"
 
 
-class PasswordInput(StrictInput):
-    current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=8, max_length=128)
-
-
-class ProfileInput(StrictInput):
-    full_name: str = Field(min_length=1, max_length=80)
-    reminders_enabled: bool
-
-    @field_validator("full_name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("full_name cannot be blank")
-        return cleaned
-
-
-class ProfileOutput(OutputModel):
-    id: int
-    email: EmailStr
-    full_name: str
-    reminders_enabled: bool
-
-
-class CategoryInput(StrictInput):
-    name: str = Field(min_length=1, max_length=40)
-    kind: Literal["income", "expense"]
-
-    @field_validator("name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("name cannot be blank")
-        return cleaned
-
-
-class CategoryOutput(OutputModel):
-    id: int
-    name: str
-    kind: Literal["income", "expense"]
-    is_archived: bool = False
-
-
-class TransactionInput(StrictInput):
-    category_id: int = Field(gt=0)
-    amount: str
-    kind: Literal["income", "expense"]
-    occurred_on: date
-    notes: str | None = Field(default=None, max_length=250)
-
-    @field_validator("amount")
-    @classmethod
-    def validate_amount(cls, v: object) -> Decimal:
-        return _parse_money_string(v, "amount", allow_zero=False)
-
-    @field_validator("notes")
-    @classmethod
-    def clean_notes(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        cleaned = v.strip()
-        return cleaned or None
-
-
-class TransactionOutput(OutputModel):
-    id: int
-    category_id: int
-    amount: Decimal
-    kind: Literal["income", "expense"]
-    occurred_on: date
-    notes: str | None = None
-
-    @field_serializer("amount")
-    def serialize_amount(self, value: Decimal) -> str:
-        return _format_two_decimals(value)
-
-
-class BudgetInput(StrictInput):
-    category_id: int = Field(gt=0)
-    month_start: date
-    limit_amount: str
-
-    @field_validator("month_start")
-    @classmethod
-    def validate_month_start(cls, v: date) -> date:
-        if v.day != 1:
-            raise ValueError("month_start must be the first day of the month")
-        return v
-
-    @field_validator("limit_amount")
-    @classmethod
-    def validate_limit_amount(cls, v: object) -> Decimal:
-        return _parse_money_string(v, "limit_amount", allow_zero=False)
-
-
-class BudgetOutput(OutputModel):
-    id: int
-    category_id: int
-    month_start: date
-    limit_amount: Decimal
-
-    @field_serializer("limit_amount")
-    def serialize_limit_amount(self, value: Decimal) -> str:
-        return _format_two_decimals(value)
-
-
-class ReminderInput(StrictInput):
-    title: str = Field(min_length=1, max_length=120)
-    schedule_type: Literal["once", "monthly"]
-    scheduled_at: datetime
-    timezone: str = Field(min_length=1, max_length=64)
-    amount: str | None = None
-
-    @field_validator("title")
-    @classmethod
-    def clean_title(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("title cannot be blank")
-        return cleaned
-
-    @field_validator("timezone")
-    @classmethod
-    def validate_timezone(cls, v: str) -> str:
-        tz_name = v.strip()
-        try:
-            ZoneInfo(tz_name)
-        except ZoneInfoNotFoundError as exc:
-            raise ValueError("Invalid IANA timezone") from exc
-        return tz_name
-
-    @field_validator("scheduled_at")
-    @classmethod
-    def validate_scheduled_at(cls, v: datetime) -> datetime:
-        if v.tzinfo is None or v.tzinfo.utcoffset(v) is None:
-            raise ValueError("scheduled_at must include a timezone offset")
-        return v
-
-    @field_validator("amount")
-    @classmethod
-    def validate_optional_amount(cls, v: object) -> Decimal | None:
-        if v is None:
-            return None
-        return _parse_money_string(v, "amount", allow_zero=True)
+class PasswordInput(_Input):
+    current_password: LoginPassword
+    new_password: NewPassword
 
     @model_validator(mode="after")
-    def validate_reminder_rules(self) -> "ReminderInput":
-        ZoneInfo(self.timezone)
+    def _must_differ(self) -> "PasswordInput":
+        if self.current_password == self.new_password:
+            raise ValueError("new password must differ from the current password")
         return self
 
 
-class ReminderOutput(OutputModel):
+class ProfileInput(_Input):
+    full_name: FullName
+    reminders_enabled: StrictBool
+
+
+class ProfileOutput(_Output):
     id: int
-    title: str
-    schedule_type: Literal["once", "monthly"]
-    scheduled_at: datetime
-    timezone: str
-    amount: Decimal | None = None
-
-    @field_serializer("amount")
-    def serialize_optional_amount(self, value: Decimal | None) -> str | None:
-        if value is None:
-            return None
-        return _format_two_decimals(value)
+    full_name: str
+    email: str
+    reminders_enabled: bool
 
 
-class TemplateInput(StrictInput):
-    name: str = Field(min_length=1, max_length=60)
-    category_id: int = Field(gt=0)
-    amount: str
-    kind: Literal["income", "expense"]
-    notes: str | None = Field(default=None, max_length=250)
+# --------------------------------------------------------------------------
+# Categories
+# --------------------------------------------------------------------------
+class CategoryInput(_Input):
+    name: CategoryName
+    type: CategoryType
+    icon_key: IconKey
+    color_value: Annotated[StrictInt, "unsigned 32-bit ARGB"]
+    is_archived: StrictBool
 
-    @field_validator("name")
-    @classmethod
-    def clean_name(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("name cannot be blank")
-        return cleaned
-
-    @field_validator("amount")
-    @classmethod
-    def validate_amount(cls, v: object) -> Decimal:
-        return _parse_money_string(v, "amount", allow_zero=False)
-
-    @field_validator("notes")
-    @classmethod
-    def clean_notes(cls, v: str | None) -> str | None:
-        if v is None:
-            return None
-        cleaned = v.strip()
-        return cleaned or None
+    @model_validator(mode="after")
+    def _color_range(self) -> "CategoryInput":
+        if not 0 <= self.color_value <= MAX_COLOR_VALUE:
+            raise ValueError("color_value must be an unsigned 32-bit integer")
+        return self
 
 
-class TemplateOutput(OutputModel):
+class CategoryOutput(_Output):
     id: int
     name: str
-    category_id: int
-    amount: Decimal
-    kind: Literal["income", "expense"]
-    notes: str | None = None
+    type: CategoryType
+    icon_key: str
+    color_value: int
+    is_archived: bool
 
-    @field_serializer("amount")
-    def serialize_amount(self, value: Decimal) -> str:
-        return _format_two_decimals(value)
+
+# --------------------------------------------------------------------------
+# Transactions
+# --------------------------------------------------------------------------
+class TransactionInput(_Input):
+    category_id: StrictInt
+    amount: Money
+    transaction_date: DateOnly
+    note: Note = ""
+
+    @model_validator(mode="after")
+    def _ids(self) -> "TransactionInput":
+        if self.category_id <= 0:
+            raise ValueError("category_id must be a positive integer")
+        return self
+
+
+class TransactionOutput(_Output):
+    id: int
+    category_id: int
+    amount: MoneyOut
+    transaction_date: date
+    note: str
+
+
+# --------------------------------------------------------------------------
+# Budgets
+# --------------------------------------------------------------------------
+class BudgetInput(_Input):
+    category_id: StrictInt
+    month_start: MonthStart
+    limit_amount: Money
+
+    @model_validator(mode="after")
+    def _ids(self) -> "BudgetInput":
+        if self.category_id <= 0:
+            raise ValueError("category_id must be a positive integer")
+        return self
+
+
+class BudgetOutput(_Output):
+    id: int
+    category_id: int
+    month_start: date
+    limit_amount: MoneyOut
+
+
+# --------------------------------------------------------------------------
+# Reminders
+# --------------------------------------------------------------------------
+class ReminderInput(_Input):
+    title: ReminderTitle
+    scheduled_at: AwareDateTime
+    timezone: TimezoneName
+    repeat_type: RepeatType
+    is_enabled: StrictBool
+
+
+class ReminderOutput(_Output):
+    id: int
+    title: str
+    scheduled_at: InstantOut
+    timezone: str
+    repeat_type: RepeatType
+    is_enabled: bool
+
+
+# --------------------------------------------------------------------------
+# Templates
+# --------------------------------------------------------------------------
+class TemplateInput(_Input):
+    category_id: StrictInt
+    name: TemplateName
+    amount: Money
+    note: Note = ""
+
+    @model_validator(mode="after")
+    def _ids(self) -> "TemplateInput":
+        if self.category_id <= 0:
+            raise ValueError("category_id must be a positive integer")
+        return self
+
+
+class TemplateOutput(_Output):
+    id: int
+    category_id: int
+    name: str
+    amount: MoneyOut
+    note: str
+
+
+# --------------------------------------------------------------------------
+# Paging
+# --------------------------------------------------------------------------
+T = TypeVar("T", bound=BaseModel)
+
+
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+    total: int
+
+
+def make_page(output_model: type[T], rows: Sequence[Any], total: int) -> "Page[T]":
+    """Build a typed Page from ORM rows. `total` is counted before paging."""
+    return Page[output_model](  # type: ignore[valid-type]
+        items=[output_model.model_validate(row) for row in rows],
+        total=total,
+    )

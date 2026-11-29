@@ -1,3 +1,72 @@
-# TODO: Configure FastAPI and PostgreSQL services.
-# This placeholder does not start any services.
-services: {}
+# PocketWise: PostgreSQL + one-shot migration + API.
+#
+# Run from the project root. Interpolation of POSTGRES_* uses backend/.env:
+#   docker compose --env-file backend/.env up --build
+#   docker compose --env-file backend/.env config --quiet
+#
+# DATABASE_URL below is built for the Compose network (host "db") and overrides
+# the localhost URL in backend/.env. Percent-encode special characters in
+# POSTGRES_PASSWORD if it is used inside a URL.
+#
+# PostgreSQL is NOT published. Put the API behind an HTTPS reverse proxy for any
+# real deployment; port 8000 is bound to the host loopback only.
+name: pocketwise
+
+services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pocketwise}
+      POSTGRES_USER: ${POSTGRES_USER:-pocketwise}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      # PostgreSQL 18+ images keep versioned data below /var/lib/postgresql.
+      - pocketwise_pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    # Optional host access for psql (loopback only). Uncomment if needed:
+    # ports:
+    #   - "127.0.0.1:5433:5432"
+
+  # Runs once, before the API serves. Never run migrations inside every worker.
+  migrate:
+    build:
+      context: ./backend
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-pocketwise}:${POSTGRES_PASSWORD:-}@db:5432/${POSTGRES_DB:-pocketwise}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-pocketwise}:${POSTGRES_PASSWORD:-}@db:5432/${POSTGRES_DB:-pocketwise}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pocketwise_pgdata:
