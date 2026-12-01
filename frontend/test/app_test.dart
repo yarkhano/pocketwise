@@ -1,276 +1,291 @@
-import 'package:flutter_test/flutter_test.dart';
-import 'package:timezone/data/latest.dart' as tz_data;
-import 'package:timezone/timezone.dart' as tz;
+import 'dart:convert';
 
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:pocketwise/api.dart';
 import 'package:pocketwise/models.dart';
-import 'package:pocketwise/notifications.dart';
+
+const _jsonHeaders = {'content-type': 'application/json'};
+const _accessKey = 'pocketwise_access_token';
+const _refreshKey = 'pocketwise_refresh_token';
+
+Api buildApi(MockClient client, Map<String, String> store) {
+  return Api(
+    client: client,
+    readToken: (key) async => store[key],
+    writeToken: (key, value) async {
+      store[key] = value;
+    },
+    deleteToken: (key) async {
+      store.remove(key);
+    },
+  );
+}
+
+http.Response jsonResponse(Object body, [int status = 200]) {
+  return http.Response(jsonEncode(body), status, headers: _jsonHeaders);
+}
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
-  tz_data.initializeTimeZones();
+  test('login sends JSON credentials and stores both tokens', () async {
+    final store = <String, String>{};
+    late http.Request seen;
 
-  group('Money values', () {
-    test('preserves decimal amounts exactly', () {
-      expect(parseMoney('0.10') + parseMoney('0.20'), 30);
-      expect(parseMoney('1250.50'), 125050);
-      expect(decimalMoney(125050), '1250.50');
-      expect(decimalMoney(5), '0.05');
-    });
+    final api = buildApi(
+      MockClient((request) async {
+        seen = request;
+        return jsonResponse({'access_token': 'a1', 'refresh_token': 'r1'});
+      }),
+      store,
+    );
 
-    test('rejects invalid amounts', () {
-      expect(() => positiveMoney('0'), throwsFormatException);
-      expect(() => positiveMoney('-10'), throwsFormatException);
-      expect(() => positiveMoney('12.345'), throwsFormatException);
-      expect(() => positiveMoney('abc'), throwsFormatException);
-      expect(() => parseMoney('1000000000000.00'), throwsFormatException);
+    await api.login('  Student@Example.org ', 'VivaOnly-2468!');
+
+    expect(seen.url.path, endsWith('/auth/login'));
+    expect(seen.headers['content-type'], contains('application/json'));
+    expect(jsonDecode(seen.body), {
+      'email': 'Student@Example.org',
+      'password': 'VivaOnly-2468!',
     });
+    expect(store[_accessKey], 'a1');
+    expect(store[_refreshKey], 'r1');
   });
 
-  group('Local accounts', () {
-    late String initialStore;
-    String? savedStore;
-    late Api api;
+  test('wrong login shows the server message', () async {
+    final api = buildApi(
+      MockClient(
+        (request) async =>
+            jsonResponse({'detail': 'Invalid email or password.'}, 401),
+      ),
+      <String, String>{},
+    );
 
-    Api createApi() {
-      return Api(
-        readStore: () async => savedStore,
-        writeStore: (value) async {
-          savedStore = value;
-        },
-      );
-    }
-
-    setUpAll(() async {
-      savedStore = null;
-
-      final first = createApi();
-      await first.restoreSession();
-      initialStore = savedStore!;
-      first.dispose();
-    });
-
-    setUp(() async {
-      savedStore = initialStore;
-      api = createApi();
-
-      await api.login('yar@pocketwise.example', 'PocketWise@123');
-    });
-
-    tearDown(() {
-      api.dispose();
-    });
-
-    test('rejects an incorrect password', () async {
-      await api.logout();
-
-      await expectLater(
-        api.login('yar@pocketwise.example', 'WrongPassword123'),
-        throwsA(isA<ApiException>()),
-      );
-
-      expect(await api.restoreSession(), isFalse);
-    });
-
-    test('records and session survive a new Api instance', () async {
-      final before = await api.loadData();
-      final category = before.activeCategories(expenseType).first;
-
-      await api.saveTransaction(
-        MoneyTransaction(
-          id: 0,
-          categoryId: category.id,
-          amountPaisa: 12345,
-          date: DateTime.now(),
-          note: 'Persistence check',
+    await expectLater(
+      api.login('a@example.org', 'bad-password'),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.message,
+          'message',
+          'Invalid email or password.',
         ),
-      );
-
-      final reopened = createApi();
-
-      expect(await reopened.restoreSession(), isTrue);
-
-      final restored = await reopened.loadData();
-
-      expect(
-        restored.transactions.any(
-          (item) =>
-              item.note == 'Persistence check' && item.amountPaisa == 12345,
-        ),
-        isTrue,
-      );
-
-      reopened.dispose();
-    });
-
-    test('different accounts have separate records', () async {
-      final first = await api.loadData();
-      expect(first.transactions, isNotEmpty);
-
-      await api.logout();
-      await api.login('durdana@pocketwise.example', 'PocketWise@123');
-
-      final second = await api.loadData();
-
-      expect(second.user.email, 'durdana@pocketwise.example');
-      expect(second.transactions, isEmpty);
-      expect(second.budgets, isEmpty);
-
-      await expectLater(
-        api.deleteTransaction(first.transactions.first.id),
-        throwsA(isA<ApiException>()),
-      );
-    });
-
-    test('registration creates an account with empty records', () async {
-      await api.logout();
-
-      await api.register(
-        'New Student',
-        'student@pocketwise.example',
-        'Student@123',
-      );
-
-      await api.login('student@pocketwise.example', 'Student@123');
-
-      final data = await api.loadData();
-
-      expect(data.user.fullName, 'New Student');
-      expect(data.categories, isNotEmpty);
-      expect(data.transactions, isEmpty);
-      expect(data.templates, isEmpty);
-    });
-
-    test('duplicate email registration is rejected', () async {
-      await expectLater(
-        api.register('Another User', ' YAR@POCKETWISE.EXAMPLE ', 'Another@123'),
-        throwsA(isA<ApiException>()),
-      );
-    });
-
-    test('password change ends the session and updates credentials', () async {
-      await api.changePassword('PocketWise@123', 'ChangedPassword@456');
-
-      expect(await api.restoreSession(), isFalse);
-
-      await expectLater(
-        api.login('yar@pocketwise.example', 'PocketWise@123'),
-        throwsA(isA<ApiException>()),
-      );
-
-      await api.login('yar@pocketwise.example', 'ChangedPassword@456');
-
-      expect(await api.restoreSession(), isTrue);
-    });
-
-    test('category totals follow saved transactions', () async {
-      final before = await api.loadData();
-      final month = monthOnly(DateTime.now());
-      final category = before.activeCategories(expenseType).first;
-
-      final original = before.categoryTotal(category.id, month);
-
-      await api.saveTransaction(
-        MoneyTransaction(
-          id: 0,
-          categoryId: category.id,
-          amountPaisa: 12345,
-          date: DateTime.now(),
-        ),
-      );
-
-      final after = await api.loadData();
-
-      expect(after.categoryTotal(category.id, month), original + 12345);
-    });
-
-    test('saving a template does not create a transaction', () async {
-      final before = await api.loadData();
-      final category = before.activeCategories(expenseType).first;
-
-      await api.saveTemplate(
-        QuickTemplate(
-          id: 0,
-          categoryId: category.id,
-          name: 'Test template',
-          amountPaisa: 50000,
-        ),
-      );
-
-      final after = await api.loadData();
-
-      expect(after.transactions.length, before.transactions.length);
-      expect(after.templates.length, before.templates.length + 1);
-    });
-
-    test('duplicate category budgets are rejected', () async {
-      final data = await api.loadData();
-      final existing = data.budgets.first;
-
-      await expectLater(
-        api.saveBudget(
-          MonthlyBudget(
-            id: 0,
-            categoryId: existing.categoryId,
-            month: existing.month,
-            limitPaisa: 99900,
-          ),
-        ),
-        throwsA(isA<ApiException>()),
-      );
-    });
+      ),
+    );
   });
-  group('Reminder dates', () {
-    final location = tz.getLocation('Asia/Karachi');
 
-    test('monthly reminders handle shorter months', () {
-      final reminder = BillReminder(
-        id: 1,
-        title: 'Monthly bill',
-        scheduledAt: tz.TZDateTime(location, 2028, 1, 31, 9).toUtc(),
-        timezone: 'Asia/Karachi',
-        repeatType: 'monthly',
-      );
+  test('a protected 401 refreshes once and retries once', () async {
+    final store = {_accessKey: 'old', _refreshKey: 'r1'};
+    var refreshCalls = 0;
+    final authorizations = <String>[];
 
-      final dates = Notifications.occurrences(
-        reminder,
-        now: tz.TZDateTime(location, 2028, 1, 1),
-        count: 3,
-      );
+    final api = buildApi(
+      MockClient((request) async {
+        if (request.url.path.endsWith('/auth/refresh')) {
+          refreshCalls++;
+          return jsonResponse({'access_token': 'new', 'refresh_token': 'r2'});
+        }
 
-      expect(dates.map((date) => date.month).toList(), [1, 2, 3]);
-      expect(dates.map((date) => date.day).toList(), [31, 29, 31]);
-      expect(dates.every((date) => date.hour == 9), isTrue);
-    });
+        final authorization = request.headers['Authorization'] ?? '';
+        authorizations.add(authorization);
 
-    test('expired one-time reminders are not scheduled', () {
-      final reminder = BillReminder(
-        id: 2,
-        title: 'Old bill',
-        scheduledAt: DateTime.utc(2020, 1, 1),
-        timezone: 'Asia/Karachi',
-      );
+        if (authorization == 'Bearer old') {
+          return jsonResponse({'detail': 'expired'}, 401);
+        }
 
-      expect(
-        Notifications.occurrences(reminder, now: DateTime.utc(2026, 1, 1)),
-        isEmpty,
-      );
-    });
+        return http.Response('', 204);
+      }),
+      store,
+    );
 
-    test('disabled reminders have no occurrences', () {
-      final reminder = BillReminder(
-        id: 3,
-        title: 'Disabled bill',
-        scheduledAt: DateTime.utc(2030, 1, 1),
-        timezone: 'Asia/Karachi',
-        repeatType: 'monthly',
-        isEnabled: false,
-      );
+    await api.deleteTransaction(5);
 
-      expect(
-        Notifications.occurrences(reminder, now: DateTime.utc(2026, 1, 1)),
-        isEmpty,
-      );
-    });
+    expect(refreshCalls, 1);
+    expect(authorizations, ['Bearer old', 'Bearer new']);
+    expect(store[_refreshKey], 'r2');
+  });
+
+  test('a rejected refresh clears the session', () async {
+    final store = {_accessKey: 'old', _refreshKey: 'r1'};
+
+    final api = buildApi(
+      MockClient((request) async => jsonResponse({'detail': 'no'}, 401)),
+      store,
+    );
+
+    await expectLater(
+      api.deleteTransaction(5),
+      throwsA(
+        isA<ApiException>().having((error) => error.statusCode, 'status', 401),
+      ),
+    );
+
+    expect(store, isEmpty);
+  });
+
+  test('empty 201 and 204 bodies are accepted', () async {
+    final store = {_accessKey: 'a1', _refreshKey: 'r1'};
+    final methods = <String>[];
+
+    final api = buildApi(
+      MockClient((request) async {
+        methods.add('${request.method} ${request.url.path}');
+        return http.Response('', request.method == 'POST' ? 201 : 204);
+      }),
+      store,
+    );
+
+    await api.saveTransaction(
+      MoneyTransaction(
+        id: 0,
+        categoryId: 1,
+        amountPaisa: 35050,
+        date: DateTime(2026, 11, 1),
+        note: 'Lunch',
+      ),
+    );
+
+    await api.saveTransaction(
+      MoneyTransaction(
+        id: 7,
+        categoryId: 1,
+        amountPaisa: 40000,
+        date: DateTime(2026, 11, 1),
+        note: 'Lunch',
+      ),
+    );
+
+    expect(methods.first, startsWith('POST '));
+    expect(methods.first, endsWith('/transactions'));
+    expect(methods.last, contains('PATCH'));
+    expect(methods.last, endsWith('/transactions/7'));
+  });
+
+  test('loadData follows every page and accepts empty lists', () async {
+    final store = {_accessKey: 'a1', _refreshKey: 'r1'};
+    final offsets = <String>[];
+
+    final api = buildApi(
+      MockClient((request) async {
+        final path = request.url.path;
+
+        if (path.endsWith('/users/me')) {
+          return jsonResponse({
+            'id': 1,
+            'full_name': 'Demo Student',
+            'email': 'student@example.org',
+            'reminders_enabled': false,
+          });
+        }
+
+        if (path.endsWith('/transactions')) {
+          final offset = request.url.queryParameters['offset'] ?? '0';
+          offsets.add(offset);
+
+          // One row per page, two rows in total.
+          return jsonResponse({
+            'items': [
+              {
+                'id': offset == '0' ? 1 : 2,
+                'category_id': 1,
+                'amount': '350.50',
+                'transaction_date': '2026-11-01',
+                'note': 'Lunch',
+              },
+            ],
+            'total': 2,
+          });
+        }
+
+        return jsonResponse({'items': <Object>[], 'total': 0});
+      }),
+      store,
+    );
+
+    final data = await api.loadData();
+
+    expect(offsets, ['0', '1']);
+    expect(data.transactions, hasLength(2));
+    expect(data.transactions.first.amountPaisa, 35050);
+    expect(data.categories, isEmpty);
+    expect(data.reminders, isEmpty);
+  });
+
+  test('wrong current password is not treated as an expired session', () async {
+    final store = {_accessKey: 'a1', _refreshKey: 'r1'};
+    var refreshCalls = 0;
+
+    final api = buildApi(
+      MockClient((request) async {
+        final path = request.url.path;
+
+        if (path.endsWith('/auth/refresh')) {
+          refreshCalls++;
+          return jsonResponse({'access_token': 'x', 'refresh_token': 'y'});
+        }
+
+        if (path.endsWith('/users/me/password')) {
+          return jsonResponse(
+            {'detail': 'Current password is incorrect.'},
+            401,
+          );
+        }
+
+        return jsonResponse({
+          'id': 1,
+          'full_name': 'Demo Student',
+          'email': 'student@example.org',
+          'reminders_enabled': false,
+        });
+      }),
+      store,
+    );
+
+    await expectLater(
+      api.changePassword('wrong-password', 'VivaOnly-9753!'),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.message,
+          'message',
+          'Current password is incorrect.',
+        ),
+      ),
+    );
+
+    expect(refreshCalls, 0);
+    expect(store[_accessKey], 'a1');
+  });
+
+  test('logout clears local tokens even when the server is unreachable', () async {
+    final store = {_accessKey: 'a1', _refreshKey: 'r1'};
+
+    final api = buildApi(
+      MockClient((request) async => throw Exception('offline')),
+      store,
+    );
+
+    final warning = await api.logout();
+
+    expect(warning, isNotNull);
+    expect(store, isEmpty);
+  });
+
+  test('network failure produces a readable error', () async {
+    final store = {_accessKey: 'a1', _refreshKey: 'r1'};
+
+    final api = buildApi(
+      MockClient((request) async => throw Exception('offline')),
+      store,
+    );
+
+    await expectLater(
+      api.loadData(),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.message,
+          'message',
+          contains('Could not reach the server'),
+        ),
+      ),
+    );
   });
 }

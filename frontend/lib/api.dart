@@ -1,689 +1,558 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
 
 import 'models.dart';
 
 class ApiException implements Exception {
-  const ApiException(this.message);
+  const ApiException(this.message, {this.statusCode});
 
   final String message;
+  final int? statusCode;
 
   @override
   String toString() => message;
 }
 
 class Api {
-  // This storage belongs only to the frontend presentation version.
-  // The future backend implementation must not treat it as server data.
-  static const _storageKey = 'pocketwise_local_accounts_v1';
+  /// Phone with `adb reverse tcp:8000 tcp:8000` and Chrome both reach the PC
+  /// at 127.0.0.1. Android emulator: pass http://10.0.2.2:8000/api/v1.
+  /// Override with --dart-define=API_BASE_URL=... and fully restart the app.
+  static const baseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://127.0.0.1:8000/api/v1',
+  );
+
+  static const _accessKey = 'pocketwise_access_token';
+  static const _refreshKey = 'pocketwise_refresh_token';
   static const _storage = FlutterSecureStorage();
+  static const _timeout = Duration(seconds: 20);
+  static const _pageSize = 200;
 
-  final Future<String?> Function() _readStore;
-  final Future<void> Function(String value) _writeStore;
+  final http.Client _client;
+  final Future<String?> Function(String key) _readToken;
+  final Future<void> Function(String key, String value) _writeToken;
+  final Future<void> Function(String key) _deleteToken;
 
-  Json? _state;
-
-  // Serialize operations to avoid overlapping saves.
-  Future<void> _queue = Future<void>.value();
+  String? _accessToken;
+  String? _refreshToken;
+  Future<void>? _loading;
+  Future<bool>? _refreshing;
 
   Api({
-    Future<String?> Function()? readStore,
-    Future<void> Function(String value)? writeStore,
-  }) : _readStore = readStore ?? (() => _storage.read(key: _storageKey)),
-       _writeStore =
-           writeStore ??
-           ((value) => _storage.write(key: _storageKey, value: value));
+    http.Client? client,
+    Future<String?> Function(String key)? readToken,
+    Future<void> Function(String key, String value)? writeToken,
+    Future<void> Function(String key)? deleteToken,
+  }) : _client = client ?? http.Client(),
+       _readToken = readToken ?? ((key) => _storage.read(key: key)),
+       _writeToken =
+           writeToken ?? ((key, value) => _storage.write(key: key, value: value)),
+       _deleteToken = deleteToken ?? ((key) => _storage.delete(key: key));
 
-  void dispose() {}
-
-  Json get _root => _state!;
-
-  List<Json> get _accounts => (_root['accounts'] as List).cast<Json>();
-
-  Json get _account {
-    final activeId = _root['active_user_id'];
-
-    for (final account in _accounts) {
-      final user = account['user'] as Json;
-
-      if (user['id'] == activeId) return account;
-    }
-
-    throw const ApiException('Please log in to continue.');
+  void dispose() {
+    _client.close();
   }
 
-  Future<T> _run<T>(FutureOr<T> Function() operation, {bool save = false}) {
-    final future = _queue.then((_) async {
-      await _initialize();
+  // ---------------------------------------------------------------------------
+  // Session storage
+  // ---------------------------------------------------------------------------
 
-      final previous = save ? jsonEncode(_root) : null;
+  Future<void> _ensureLoaded() => _loading ??= _readSession();
 
-      try {
-        final result = await operation();
+  Future<void> _readSession() async {
+    try {
+      _accessToken = await _readToken(_accessKey);
+      _refreshToken = await _readToken(_refreshKey);
+    } catch (_) {
+      _accessToken = null;
+      _refreshToken = null;
+    }
 
-        if (save) {
-          await _writeStore(jsonEncode(_root));
-        }
+    if ((_accessToken ?? '').isEmpty || (_refreshToken ?? '').isEmpty) {
+      _accessToken = null;
+      _refreshToken = null;
+    }
+  }
 
-        return result;
-      } catch (_) {
-        // Restore the previous in-memory state if validation or saving fails.
-        if (previous != null) {
-          _state = jsonDecode(previous) as Json;
-        }
+  Future<void> _saveSession(dynamic response) async {
+    if (response is! Map) {
+      throw const ApiException('The server returned an unexpected sign-in response.');
+    }
 
-        rethrow;
+    final access = response['access_token'];
+    final refresh = response['refresh_token'];
+
+    if (access is! String ||
+        access.isEmpty ||
+        refresh is! String ||
+        refresh.isEmpty) {
+      throw const ApiException('The server returned an unexpected sign-in response.');
+    }
+
+    _accessToken = access;
+    _refreshToken = refresh;
+
+    try {
+      await _writeToken(_accessKey, access);
+      await _writeToken(_refreshKey, refresh);
+    } catch (_) {
+      // Storage failed: the session still works in memory until the app closes.
+    }
+  }
+
+  Future<void> _clearSession() async {
+    _accessToken = null;
+    _refreshToken = null;
+
+    try {
+      await _deleteToken(_accessKey);
+      await _deleteToken(_refreshKey);
+    } catch (_) {
+      // Nothing more can be done; in-memory credentials are already cleared.
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Authentication
+  // ---------------------------------------------------------------------------
+
+  /// True when saved credentials exist and the server did not reject them.
+  /// A network failure keeps the session so the home screen can offer Retry.
+  Future<bool> restoreSession() async {
+    await _ensureLoaded();
+
+    if (_accessToken == null || _refreshToken == null) return false;
+
+    try {
+      await _request('GET', '/users/me');
+      return true;
+    } on ApiException catch (error) {
+      if (error.statusCode == 401) {
+        await _clearSession();
+        return false;
       }
-    });
 
-    _queue = future.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stack) {},
+      return true;
+    }
+  }
+
+  Future<void> register(String fullName, String email, String password) async {
+    await _request(
+      'POST',
+      '/auth/register',
+      body: {
+        'full_name': fullName.trim(),
+        'email': email.trim(),
+        'password': password,
+      },
+      authenticated: false,
+      retry: false,
+    );
+  }
+
+  Future<void> login(String email, String password) async {
+    final response = await _request(
+      'POST',
+      '/auth/login',
+      body: {'email': email.trim(), 'password': password},
+      authenticated: false,
+      retry: false,
     );
 
+    await _saveSession(response);
+  }
+
+  /// Always clears the local session. Returns a warning when the server could
+  /// not confirm that the session was closed.
+  Future<String?> logout() async {
+    await _ensureLoaded();
+
+    final token = _refreshToken;
+    String? warning;
+
+    try {
+      if (token != null) {
+        await _request(
+          'POST',
+          '/auth/logout',
+          body: {'refresh_token': token},
+          authenticated: false,
+          retry: false,
+        );
+      }
+    } on ApiException {
+      warning =
+          'You were signed out on this device, but the server could not '
+          'confirm that the session was closed.';
+    } finally {
+      await _clearSession();
+    }
+
+    return warning;
+  }
+
+  /// All callers share one in-flight renewal.
+  Future<bool> _refreshSession() {
+    final running = _refreshing;
+    if (running != null) return running;
+
+    final future = _performRefresh().whenComplete(() => _refreshing = null);
+    _refreshing = future;
     return future;
   }
 
-  Future<void> _initialize() async {
-    if (_state != null) return;
-
-    final saved = await _readStore();
-
-    if (saved != null) {
-      try {
-        final decoded = jsonDecode(saved);
-
-        if (decoded is! Map<String, dynamic> ||
-            decoded['version'] != 1 ||
-            decoded['accounts'] is! List ||
-            decoded['next_user_id'] is! int ||
-            decoded['next_record_id'] is! int) {
-          throw const FormatException();
-        }
-
-        _state = decoded;
-        return;
-      } catch (_) {
-        throw const ApiException(
-          'Saved account data could not be opened. '
-          'Your existing data has not been overwritten.',
-        );
-      }
-    }
-
-    _state = {
-      'version': 1,
-      'active_user_id': null,
-      'next_user_id': 1,
-      'next_record_id': 100,
-      'accounts': <Json>[],
-    };
+  Future<bool> _performRefresh() async {
+    final token = _refreshToken;
+    if (token == null) return false;
 
     try {
-      // Fictional classroom credentials only.
-      final yar = await _createAccount(
-        'Muhammad Yar Khan',
-        'yar@pocketwise.example',
-        'PocketWise@123',
+      final response = await _request(
+        'POST',
+        '/auth/refresh',
+        body: {'refresh_token': token},
+        authenticated: false,
+        retry: false,
       );
 
-      await _createAccount(
-        'Durdana Bila',
-        'durdana@pocketwise.example',
-        'PocketWise@123',
-      );
+      await _saveSession(response);
+      return true;
+    } on ApiException catch (error) {
+      if (error.statusCode == 401) {
+        await _clearSession();
+        return false;
+      }
 
-      await _createAccount(
-        'Zain Ul Hadi',
-        'zain@pocketwise.example',
-        'PocketWise@123',
-      );
-
-      // The first account has sample records for presenting reports.
-      // The other accounts start empty to demonstrate account separation.
-      _addPresentationRecords(yar);
-
-      await _writeStore(jsonEncode(_root));
-    } catch (_) {
-      _state = null;
       rethrow;
     }
   }
 
-  static String _normalizeEmail(String value) {
-    return value.trim().toLowerCase();
+  // ---------------------------------------------------------------------------
+  // HTTP
+  // ---------------------------------------------------------------------------
+
+  Future<http.Response> _send(
+    String method,
+    Uri uri,
+    Map<String, String> headers,
+    String? body,
+  ) async {
+    final request = http.Request(method, uri)..headers.addAll(headers);
+
+    if (body != null) request.body = body;
+
+    final streamed = await _client.send(request);
+    return http.Response.fromStream(streamed);
   }
 
-  static void _validatePassword(String value) {
-    if (value.length < 8 || value.length > 128) {
+  Future<dynamic> _request(
+    String method,
+    String path, {
+    Json? body,
+    Map<String, String>? query,
+    bool authenticated = true,
+    bool retry = true,
+  }) async {
+    await _ensureLoaded();
+
+    final headers = <String, String>{'Accept': 'application/json'};
+
+    if (body != null) headers['Content-Type'] = 'application/json';
+
+    if (authenticated) {
+      final token = _accessToken;
+
+      if (token == null) {
+        throw const ApiException('Please log in to continue.', statusCode: 401);
+      }
+
+      headers['Authorization'] = 'Bearer $token';
+    }
+
+    final uri = Uri.parse('$baseUrl$path').replace(
+      queryParameters: (query == null || query.isEmpty) ? null : query,
+    );
+
+    final http.Response response;
+
+    try {
+      response = await _send(
+        method,
+        uri,
+        headers,
+        body == null ? null : jsonEncode(body),
+      ).timeout(_timeout);
+    } on TimeoutException {
       throw const ApiException(
-        'Password must contain between 8 and 128 characters.',
+        'The server took too long to respond. If you were saving, check your '
+        'records before trying again.',
+      );
+    } catch (_) {
+      throw const ApiException(
+        'Could not reach the server. Check the connection and try again.',
       );
     }
-  }
 
-  static void _validateText(
-    String value,
-    String label,
-    int maximum, {
-    bool optional = false,
-  }) {
-    if (!optional && value.trim().isEmpty) {
-      throw ApiException('Enter $label.');
-    }
-
-    if (value.trim().length > maximum) {
-      throw ApiException('$label must not exceed $maximum characters.');
-    }
-  }
-
-  static void _validateAmount(int value) {
-    if (value <= 0 || value > maximumAmountPaisa) {
-      throw const ApiException('Enter a valid positive amount.');
-    }
-  }
-
-  Future<String> _passwordHash(
-    String password,
-    String salt,
-    int iterations,
-  ) async {
-    final algorithm = Pbkdf2(
-      macAlgorithm: Hmac.sha256(),
-      iterations: iterations,
-      bits: 256,
-    );
-
-    final key = await algorithm.deriveKey(
-      secretKey: SecretKey(utf8.encode(password)),
-      nonce: base64Decode(salt),
-    );
-
-    return base64Encode(await key.extractBytes());
-  }
-
-  Future<Json> _makeCredential(String password) async {
-    const iterations = 600000;
-    final random = Random.secure();
-
-    final salt = base64Encode(
-      List<int>.generate(16, (_) => random.nextInt(256)),
-    );
-
-    return {
-      'salt': salt,
-      'iterations': iterations,
-      'hash': await _passwordHash(password, salt, iterations),
-    };
-  }
-
-  Future<bool> _passwordMatches(Json credential, String password) async {
-    final actual = await _passwordHash(
-      password,
-      credential['salt'] as String,
-      credential['iterations'] as int,
-    );
-
-    final expectedBytes = base64Decode(credential['hash'] as String);
-    final actualBytes = base64Decode(actual);
-
-    if (expectedBytes.length != actualBytes.length) return false;
-
-    var difference = 0;
-
-    for (var index = 0; index < actualBytes.length; index++) {
-      difference |= expectedBytes[index] ^ actualBytes[index];
-    }
-
-    return difference == 0;
-  }
-
-  int _newRecordId() {
-    final id = _root['next_record_id'] as int;
-    _root['next_record_id'] = id + 1;
-    return id;
-  }
-
-  Future<Json> _createAccount(
-    String fullName,
-    String email,
-    String password,
-  ) async {
-    final id = _root['next_user_id'] as int;
-    final credential = await _makeCredential(password);
-
-    _root['next_user_id'] = id + 1;
-
-    final account = <String, dynamic>{
-      'user': {
-        'id': id,
-        'full_name': fullName.trim(),
-        'email': _normalizeEmail(email),
-        'reminders_enabled': false,
-      },
-      'credential': credential,
-      'categories': _defaultCategories(),
-      'transactions': <Json>[],
-      'budgets': <Json>[],
-      'reminders': <Json>[],
-      'templates': <Json>[],
-    };
-
-    (_root['accounts'] as List).add(account);
-    return account;
-  }
-
-  List<Json> _defaultCategories() {
-    final definitions = [
-      ('Food', expenseType, 'food', 0xFFE76F00),
-      ('Transport', expenseType, 'transport', 0xFF2563EB),
-      ('Shopping', expenseType, 'shopping', 0xFF9333EA),
-      ('Bills', expenseType, 'bills', 0xFF0891B2),
-      ('Education', expenseType, 'education', 0xFF2563EB),
-      ('Health', expenseType, 'health', 0xFFBE3445),
-      ('Allowance', incomeType, 'allowance', 0xFF087F5B),
-      ('Salary', incomeType, 'salary', 0xFF2563EB),
-    ];
-
-    return [
-      for (final item in definitions)
-        {
-          'id': _newRecordId(),
-          'name': item.$1,
-          'type': item.$2,
-          'icon_key': item.$3,
-          'color_value': item.$4,
-          'is_archived': false,
-        },
-    ];
-  }
-
-  void _addPresentationRecords(Json account) {
-    final categories = (account['categories'] as List).cast<Json>();
-
-    int categoryId(String name) {
-      return categories.firstWhere((category) => category['name'] == name)['id']
-          as int;
-    }
-
-    final now = DateTime.now();
-    final month = monthOnly(now);
-    final previousMonth = DateTime(now.year, now.month - 1);
-
-    final transactions = [
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Allowance'),
-        amountPaisa: 3000000,
-        date: month,
-        note: 'Monthly allowance',
-      ),
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Food'),
-        amountPaisa: 850000,
-        date: dateOnly(now),
-        note: 'Food spending',
-      ),
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Transport'),
-        amountPaisa: 150000,
-        date: dateOnly(now),
-        note: 'Bus fares',
-      ),
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Shopping'),
-        amountPaisa: 220000,
-        date: dateOnly(now),
-        note: 'Stationery and supplies',
-      ),
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Allowance'),
-        amountPaisa: 2500000,
-        date: previousMonth,
-        note: 'Previous allowance',
-      ),
-      MoneyTransaction(
-        id: _newRecordId(),
-        categoryId: categoryId('Food'),
-        amountPaisa: 750000,
-        date: DateTime(previousMonth.year, previousMonth.month, 5),
-        note: 'Previous food spending',
-      ),
-    ];
-
-    account['transactions'] = [
-      for (final item in transactions) {'id': item.id, ...item.toInput()},
-    ];
-
-    final budgets = [
-      MonthlyBudget(
-        id: _newRecordId(),
-        categoryId: categoryId('Food'),
-        month: month,
-        limitPaisa: 1000000,
-      ),
-      MonthlyBudget(
-        id: _newRecordId(),
-        categoryId: categoryId('Transport'),
-        month: month,
-        limitPaisa: 500000,
-      ),
-    ];
-
-    account['budgets'] = [
-      for (final item in budgets) {'id': item.id, ...item.toInput()},
-    ];
-
-    final templates = [
-      QuickTemplate(
-        id: _newRecordId(),
-        categoryId: categoryId('Food'),
-        name: 'University lunch',
-        amountPaisa: 35000,
-        note: 'Lunch',
-      ),
-      QuickTemplate(
-        id: _newRecordId(),
-        categoryId: categoryId('Transport'),
-        name: 'Bus fare',
-        amountPaisa: 10000,
-        note: 'Travel to university',
-      ),
-    ];
-
-    account['templates'] = [
-      for (final item in templates) {'id': item.id, ...item.toInput()},
-    ];
-  }
-
-  Future<bool> restoreSession() {
-    return _run(() {
-      final activeId = _root['active_user_id'];
-
-      return _accounts.any(
-        (account) => (account['user'] as Json)['id'] == activeId,
-      );
-    });
-  }
-
-  Future<void> register(String fullName, String email, String password) {
-    return _run<void>(() async {
-      _validateText(fullName, 'your name', 80);
-      _validatePassword(password);
-
-      final normalized = _normalizeEmail(email);
-
-      if (normalized.length > 254 ||
-          !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(normalized)) {
-        throw const ApiException('Enter a valid email address.');
-      }
-
-      if (_accounts.any(
-        (account) => (account['user'] as Json)['email'] == normalized,
-      )) {
-        throw const ApiException('An account with this email already exists.');
-      }
-
-      await _createAccount(fullName, normalized, password);
-    }, save: true);
-  }
-
-  Future<void> login(String email, String password) {
-    return _run<void>(() async {
-      final normalized = _normalizeEmail(email);
-      Json? selected;
-
-      for (final account in _accounts) {
-        if ((account['user'] as Json)['email'] == normalized) {
-          selected = account;
-          break;
-        }
-      }
-
-      if (selected == null ||
-          !await _passwordMatches(selected['credential'] as Json, password)) {
-        throw const ApiException('Incorrect email or password.');
-      }
-
-      _root['active_user_id'] = (selected['user'] as Json)['id'];
-    }, save: true);
-  }
-
-  Future<String?> logout() {
-    return _run<String?>(() {
-      _root['active_user_id'] = null;
-      return null;
-    }, save: true);
-  }
-
-  AppData _data() {
-    final account = _account;
-
-    return AppData(
-      user: UserProfile.fromJson(account['user'] as Json),
-      categories: _rows('categories').map(ExpenseCategory.fromJson).toList(),
-      transactions: _rows(
-        'transactions',
-      ).map(MoneyTransaction.fromJson).toList(),
-      budgets: _rows('budgets').map(MonthlyBudget.fromJson).toList(),
-      reminders: _rows('reminders').map(BillReminder.fromJson).toList(),
-      templates: _rows('templates').map(QuickTemplate.fromJson).toList(),
-    );
-  }
-
-  Future<AppData> loadData() => _run(_data);
-
-  List<Json> _rows(String collection) {
-    return List<Json>.from(_account[collection] as List);
-  }
-
-  Json? _existing(String collection, int id) {
-    if (id == 0) return null;
-
-    for (final row in _rows(collection)) {
-      if (row['id'] == id) return row;
-    }
-
-    throw const ApiException('The requested record was not found.');
-  }
-
-  void _put(String collection, int id, Json input) {
-    if (id != 0) _existing(collection, id);
-
-    final savedId = id == 0 ? _newRecordId() : id;
-
-    _account[collection] = [
-      ..._rows(collection).where((row) => row['id'] != savedId),
-      {'id': savedId, ...input},
-    ];
-  }
-
-  Future<void> _delete(String collection, int id) {
-    return _run<void>(() {
-      _existing(collection, id);
-
-      _account[collection] = _rows(
-        collection,
-      ).where((row) => row['id'] != id).toList();
-    }, save: true);
-  }
-
-  ExpenseCategory _checkCategory(
-    int id, {
-    int? existingCategoryId,
-    bool expenseOnly = false,
-  }) {
-    final category = _data().category(id);
-
-    if (category.isArchived && id != existingCategoryId) {
-      throw const ApiException('Choose an active category.');
-    }
-
-    if (expenseOnly && category.type != expenseType) {
-      throw const ApiException('Budgets require an expense category.');
-    }
-
-    return category;
-  }
-
-  Future<void> saveCategory(ExpenseCategory value) {
-    return _run<void>(() {
-      _validateText(value.name, 'a category name', 40);
-
-      if (value.type != incomeType && value.type != expenseType) {
-        throw const ApiException('Choose income or expense.');
-      }
-
-      final data = _data();
-
-      if (data.categories.any(
-        (category) =>
-            category.id != value.id &&
-            category.type == value.type &&
-            category.name.toLowerCase() == value.name.trim().toLowerCase(),
-      )) {
-        throw const ApiException('This category name already exists.');
-      }
-
-      if (value.id != 0) {
-        final old = data.category(value.id);
-
-        final referenced =
-            data.categoryHasTransactions(value.id) ||
-            data.budgets.any((item) => item.categoryId == value.id) ||
-            data.templates.any((item) => item.categoryId == value.id);
-
-        if (referenced && old.type != value.type) {
-          throw const ApiException(
-            'The category type cannot change while records use it.',
-          );
-        }
-      }
-
-      _put('categories', value.id, value.toInput());
-    }, save: true);
-  }
-
-  Future<void> saveTransaction(MoneyTransaction value) {
-    return _run<void>(() {
-      _validateAmount(value.amountPaisa);
-      _validateText(value.note, 'the note', 250, optional: true);
-
-      final old = _existing('transactions', value.id);
-
-      _checkCategory(
-        value.categoryId,
-        existingCategoryId: old?['category_id'] as int?,
-      );
-
-      _put('transactions', value.id, value.toInput());
-    }, save: true);
-  }
-
-  Future<void> deleteTransaction(int id) => _delete('transactions', id);
-
-  Future<void> saveBudget(MonthlyBudget value) {
-    return _run<void>(() {
-      _validateAmount(value.limitPaisa);
-
-      final old = _existing('budgets', value.id);
-
-      _checkCategory(
-        value.categoryId,
-        existingCategoryId: old?['category_id'] as int?,
-        expenseOnly: true,
-      );
-
-      if (_data().budgets.any(
-        (budget) =>
-            budget.id != value.id &&
-            budget.categoryId == value.categoryId &&
-            sameMonth(budget.month, value.month),
-      )) {
-        throw const ApiException(
-          'This category already has a budget for that month.',
+    if (response.statusCode == 401 && authenticated && retry) {
+      final renewed = await _refreshSession();
+
+      if (renewed) {
+        return _request(
+          method,
+          path,
+          body: body,
+          query: query,
+          authenticated: authenticated,
+          retry: false,
         );
       }
 
-      _put('budgets', value.id, value.toInput());
-    }, save: true);
+      throw const ApiException(
+        'Your session has expired. Please log in again.',
+        statusCode: 401,
+      );
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      final text = utf8.decode(response.bodyBytes, allowMalformed: true);
+
+      if (text.trim().isEmpty) return null;
+
+      try {
+        return jsonDecode(text);
+      } on FormatException {
+        throw const ApiException('The server returned an unreadable response.');
+      }
+    }
+
+    throw ApiException(_errorMessage(response), statusCode: response.statusCode);
   }
 
-  Future<void> deleteBudget(int id) => _delete('budgets', id);
+  static String _errorMessage(http.Response response) {
+    final status = response.statusCode;
+
+    if (status == 429) {
+      return 'Too many attempts. Please wait a moment and try again.';
+    }
+
+    if (status >= 500) {
+      return 'The server had a problem. Please try again in a moment.';
+    }
+
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+
+      if (decoded is Map) {
+        final detail = decoded['detail'];
+
+        if (detail is String && detail.trim().isNotEmpty) return detail;
+
+        if (detail is List) {
+          final messages = <String>[];
+
+          for (final entry in detail) {
+            if (entry is! Map) continue;
+
+            final message = entry['msg'];
+            if (message is! String || message.isEmpty) continue;
+
+            String? field;
+            final location = entry['loc'];
+
+            if (location is List) {
+              for (final part in location.reversed) {
+                if (part is String && part != 'body') {
+                  field = part.replaceAll('_', ' ');
+                  break;
+                }
+              }
+            }
+
+            messages.add(
+              field == null || field.isEmpty
+                  ? message
+                  : '${field[0].toUpperCase()}${field.substring(1)}: $message',
+            );
+          }
+
+          if (messages.isNotEmpty) return messages.join('\n');
+        }
+      }
+    } catch (_) {
+      // Fall through to the generic messages below.
+    }
+
+    if (status == 404) return 'The requested record was not found.';
+    if (status == 409) return 'This change conflicts with existing data.';
+    if (status == 422) return 'Some of the information entered is not valid.';
+    if (status == 401) return 'Your credentials were not accepted.';
+
+    return 'The request failed (status $status).';
+  }
+
+  /// Reads every page. Never returns a partial list as if it were complete.
+  Future<List<Json>> _all(
+    String path, {
+    Map<String, String> query = const {},
+  }) async {
+    final rows = <Json>[];
+    var offset = 0;
+    var total = 0;
+
+    while (true) {
+      final response = await _request(
+        'GET',
+        path,
+        query: {...query, 'limit': '$_pageSize', 'offset': '$offset'},
+      );
+
+      if (response is! Map) {
+        throw const ApiException('The server returned an invalid list.');
+      }
+
+      final items = response['items'];
+      final count = response['total'];
+
+      if (items is! List || count is! int) {
+        throw const ApiException('The server returned an invalid list.');
+      }
+
+      for (final item in items) {
+        if (item is! Map) {
+          throw const ApiException('The server returned an invalid list.');
+        }
+
+        rows.add(Map<String, dynamic>.from(item));
+      }
+
+      total = count;
+      offset += items.length;
+
+      if (items.isEmpty || rows.length >= total) break;
+    }
+
+    if (rows.length < total) {
+      throw const ApiException('The server returned an incomplete list.');
+    }
+
+    return rows;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Snapshot
+  // ---------------------------------------------------------------------------
+
+  Future<AppData> loadData() async {
+    final profile = await _request('GET', '/users/me');
+
+    if (profile is! Map) {
+      throw const ApiException('The server returned an invalid profile.');
+    }
+
+    final categories = await _all(
+      '/categories',
+      query: const {'include_archived': 'true'},
+    );
+    final transactions = await _all('/transactions');
+    final budgets = await _all('/budgets');
+    final reminders = await _all('/reminders');
+    final templates = await _all('/templates');
+
+    try {
+      return AppData(
+        user: UserProfile.fromJson(Map<String, dynamic>.from(profile)),
+        categories: categories.map(ExpenseCategory.fromJson).toList(),
+        transactions: transactions.map(MoneyTransaction.fromJson).toList(),
+        budgets: budgets.map(MonthlyBudget.fromJson).toList(),
+        reminders: reminders.map(BillReminder.fromJson).toList(),
+        templates: templates.map(QuickTemplate.fromJson).toList(),
+      );
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      throw const ApiException(
+        'The server returned data the app could not read.',
+      );
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Writes: id 0 creates (POST); a persisted id edits (PATCH).
+  // ---------------------------------------------------------------------------
+
+  Future<void> _save(String path, int id, Json body) async {
+    await _request(
+      id == 0 ? 'POST' : 'PATCH',
+      id == 0 ? path : '$path/$id',
+      body: body,
+    );
+  }
+
+  Future<void> _remove(String path, int id) async {
+    await _request('DELETE', '$path/$id');
+  }
+
+  Future<void> saveCategory(ExpenseCategory value) {
+    return _save('/categories', value.id, value.toInput());
+  }
+
+  Future<void> saveTransaction(MoneyTransaction value) {
+    return _save('/transactions', value.id, value.toInput());
+  }
+
+  Future<void> deleteTransaction(int id) => _remove('/transactions', id);
+
+  Future<void> saveBudget(MonthlyBudget value) {
+    return _save('/budgets', value.id, value.toInput());
+  }
+
+  Future<void> deleteBudget(int id) => _remove('/budgets', id);
 
   Future<void> saveReminder(BillReminder value) {
-    return _run<void>(() {
-      _validateText(value.title, 'a reminder title', 120);
-
-      if (value.repeatType != 'once' && value.repeatType != 'monthly') {
-        throw const ApiException('Choose a valid reminder repeat option.');
-      }
-
-      if (value.isEnabled &&
-          !value.isMonthly &&
-          !value.scheduledAt.isAfter(DateTime.now())) {
-        throw const ApiException('Choose a future reminder time.');
-      }
-
-      _put('reminders', value.id, value.toInput());
-    }, save: true);
+    return _save('/reminders', value.id, value.toInput());
   }
 
-  Future<void> deleteReminder(int id) => _delete('reminders', id);
+  Future<void> deleteReminder(int id) => _remove('/reminders', id);
 
   Future<void> saveTemplate(QuickTemplate value) {
-    return _run<void>(() {
-      _validateText(value.name, 'a template name', 60);
-      _validateText(value.note, 'the note', 250, optional: true);
-      _validateAmount(value.amountPaisa);
-      _checkCategory(value.categoryId);
-
-      _put('templates', value.id, value.toInput());
-    }, save: true);
+    return _save('/templates', value.id, value.toInput());
   }
 
-  Future<void> deleteTemplate(int id) => _delete('templates', id);
+  Future<void> deleteTemplate(int id) => _remove('/templates', id);
 
   Future<void> updateProfile({
     required String fullName,
     required bool remindersEnabled,
-  }) {
-    return _run<void>(() {
-      _validateText(fullName, 'your name', 80);
-
-      final user = _account['user'] as Json;
-      user['full_name'] = fullName.trim();
-      user['reminders_enabled'] = remindersEnabled;
-    }, save: true);
+  }) async {
+    await _request(
+      'PATCH',
+      '/users/me',
+      body: {
+        'full_name': fullName.trim(),
+        'reminders_enabled': remindersEnabled,
+      },
+    );
   }
 
-  Future<void> changePassword(String currentPassword, String newPassword) {
-    return _run<void>(() async {
-      final account = _account;
+  Future<void> changePassword(String currentPassword, String newPassword) async {
+    // The server answers a wrong current password with 401, which must not be
+    // mistaken for an expired access token. Validate/renew the token first,
+    // then send the change without the automatic refresh-and-retry.
+    await _request('GET', '/users/me');
 
-      if (!await _passwordMatches(
-        account['credential'] as Json,
-        currentPassword,
-      )) {
-        throw const ApiException('Your current password is incorrect.');
-      }
+    await _request(
+      'POST',
+      '/users/me/password',
+      body: {
+        'current_password': currentPassword,
+        'new_password': newPassword,
+      },
+      retry: false,
+    );
 
-      _validatePassword(newPassword);
-
-      if (currentPassword == newPassword) {
-        throw const ApiException('Choose a different new password.');
-      }
-
-      account['credential'] = await _makeCredential(newPassword);
-      _root['active_user_id'] = null;
-    }, save: true);
+    // The server revoked every session of this account.
+    await _clearSession();
   }
 }

@@ -833,7 +833,7 @@ def test_small_amounts_sum_exactly(client, user_a):
     ],
 )
 def test_transaction_validation_422(client, user_a, over):
-    body = txn_body(user_a.cats["Food"], **over)
+    body = {**txn_body(user_a.cats["Food"]), **over}
     assert client.post(f"{V1}/transactions", json=body, headers=user_a.headers).status_code == 422
 
 
@@ -843,7 +843,8 @@ def test_transaction_note_trimmed_and_optional(client, user_a):
     assert client.post(f"{V1}/transactions", json=body, headers=user_a.headers).status_code == 201
     spaced = create(client, user_a, "/transactions", txn_body(food, note="  Lunch  "))
     assert spaced["note"] == "Lunch"
-    assert items(client, "/transactions", user_a.headers)["items"][0]["note"] == ""
+    rows = items(client, "/transactions", user_a.headers)["items"]
+    assert next(r for r in rows if r["transaction_date"] == "2026-11-01")["note"] == ""
 
 
 def test_transaction_date_is_never_shifted(client, user_a):

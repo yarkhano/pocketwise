@@ -43,7 +43,7 @@ def _ensure_deliverable(payload: ReminderInput) -> None:
         and payload.scheduled_at <= datetime.now(timezone.utc)
     ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             detail="An enabled one-time reminder must be scheduled in the future.",
         )
 
